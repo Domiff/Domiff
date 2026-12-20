@@ -20,17 +20,51 @@ that behaves the same in production as it does locally.
 ## Technologies
 
 | Area | Stack |
-| ----------------- | ---------------------------------------------------------------------------- |
-| **Backend**       | Python · FastAPI · Django / DRF · Strawberry (GraphQL) · aiogram 3  |
-| **Tasks**         | Celery · Taskiq · RabbitMQ                                          |
-| **Data**          | PostgreSQL · Redis · SQLAlchemy 2 · Alembic · S3-compatible storage   |
-| **Auth**          | JWT (RS256, refresh rotation) · fastapi-users · Simple JWT · cookie sessions · CSRF · RBAC |
-| **Quality**       | pytest · httpx · ruff · pre-commit · structlog                 |
-| **Infra**         | Docker Compose · Nginx · Gunicorn / Uvicorn · Grafana + Loki · uv    |
+| ----------------- | -------------------------------------------------------------- |
+| **Backend**       | Python · FastAPI · Django / DRF · Strawberry (GraphQL) · aiogram 3 |
+| **Data**          | PostgreSQL · Redis · SQLAlchemy 2 · Alembic · Qdrant · S3 |
+| **Messaging**     | RabbitMQ |
+| **Tasks**         | Taskiq · Celery |
+| **Auth**          | JWT (RS256) · refresh rotation · Redis blocklist |
+| **Tooling**       | pytest · ruff · pre-commit · uv |
+| **Infra**         | Docker Compose · Caddy · Grafana · Loki |
 
 ---
 
 ## Featured Projects
+
+### ToDo — tasks across API, Telegram and an AI assistant
+
+Five repositories, one system: [todo-api](https://github.com/Domiff/todo-api) holds
+the tasks, [todo-auth](https://github.com/Domiff/todo-auth) issues the tokens,
+[todo-ai](https://github.com/Domiff/todo-ai) answers questions about those tasks,
+[todo-bot](https://github.com/Domiff/todo-bot) is the Telegram client, and
+[todo-infrastructure](https://github.com/Domiff/todo-infrastructure) is the shared
+Postgres, Redis, RabbitMQ, Qdrant and Caddy stack.
+
+- **Identity is a separate service** — register and login live in todo-auth. Access
+  tokens are RS256 JWTs (15 minutes), refresh tokens rotate in an httpOnly cookie
+  behind a CSRF double submit, and a second use of the same refresh is rejected in
+  Redis (`SET NX`). Downstream services only call `POST /auth/verify`. A hard delete
+  writes a transactional outbox row; a relay publishes `todo.user.deleted.v1`, and
+  todo-api drops that user's tasks.
+- **Task changes are events, not callbacks** — create, update and delete in todo-api
+  publish CloudEvents onto RabbitMQ. todo-bot notifies the owner; todo-ai indexes
+  the task. A Celery Beat job emits the same event when a deadline passes. Full-text
+  search is PostgreSQL `tsvector` with a GIN index, not an `icontains` scan.
+- **Answers come from the user's own tasks** — todo-ai consumes the queue, embeds
+  title, body and category with FastEmbed, and stores points in Qdrant filtered by
+  `user_id`. A question retrieves the nearest tasks, the LLM (OpenRouter) is told to
+  use only those, and the turn is saved. If only status or deadline change, the
+  vector is left alone and the payload is updated.
+- **The bot is a client, not a second backend** — multi-step forms are aiogram-dialog
+  FSMs stored in Redis, so a half-filled form survives a restart. The bot refreshes
+  JWTs itself against todo-auth.
+
+`Django` · `DRF` · `FastAPI` · `JWT (RS256)` · `RabbitMQ` · `CloudEvents` ·
+`Qdrant` · `Taskiq` · `Celery` · `aiogram 3` · `Caddy` · `PostgreSQL` · `Redis`
+
+---
 
 ### [cafe](https://github.com/Domiff/cafe) — website and back office for a coffee shop
 
@@ -81,97 +115,17 @@ posts, comments and profiles — is exposed through a single GraphQL schema.
 
 ---
 
-### [realtime-messenger](https://github.com/Domiff/realtime-messenger) — messenger backend with live delivery
-
-A FastAPI backend for chats: membership with roles, message history over REST and live
-delivery over WebSockets, with a SQLAdmin back office on top.
-
-- **Delivery through Redis pub/sub** — every frame is persisted as a message and published
-  to a channel shared by the chat's members, and each member's socket forwards it on. No
-  connection is tied to the process that accepted it, so the app scales past one worker.
-- **Roles and membership as domain rules** — `owner`, `admin` or `member` per chat, chats
-  that are private or group, and a second join answered with `409` rather than a duplicate
-  row.
-- **The WebSocket handshake carries the token in the query string** — browsers cannot set
-  headers there, so the token is read from the URL and the socket joins the chat and
-  subscribes on connect.
-- **Rate limits tuned per endpoint** — 3 logins a minute against guessing, but a looser
-  limit on refresh, because clients call it themselves and several open tabs would trip a
-  tight one at once.
-- **Every auth failure answers the same `401`** — a bad token, an unknown email and a wrong
-  password are indistinguishable, so the API cannot be used to enumerate accounts. The
-  refresh token stays in an httpOnly, secure, `samesite=strict` cookie and rotates on use.
-- **Tests need no services** — the suite runs against in-memory SQLite built from the
-  SQLAlchemy metadata, with payloads from Faker factories.
-
-`FastAPI` · `WebSockets` · `Redis pub/sub` · `SQLAlchemy 2 (async)` · `Alembic` ·
-`fastapi-guard` · `SQLAdmin` · `S3` · `PostgreSQL` · `pytest`
-
----
-
 ## Other Projects
 
-### API Services
-
 | Project | Description | Stack |
 | ------- | ----------- | ----- |
-| **[todo-api](https://github.com/Domiff/todo-api)** | Task manager API: Simple JWT with rotation and a token blacklist, separate web and Telegram registration flows behind one identity model, async CRUD over tasks and urgency-based categories, Swagger docs. Deployed behind Nginx over a Unix socket, with container logs collected by Promtail into Loki. | Django · DRF · Simple JWT · PostgreSQL · Nginx · Docker Compose · Grafana + Loki |
-| **[crypto-api](https://github.com/Domiff/crypto-api)** | Deribit index price tracker: a Celery worker ingests prices on a schedule into PostgreSQL, with a read-only API on top. | FastAPI · Celery · RabbitMQ · PostgreSQL |
-| **[reputation](https://github.com/Domiff/reputation)** | Reputation system with atomic point transfers between users and a full transfer log. Thin views, rules in a service, ORM queries isolated in a repository. | DRF · Simple JWT · drf-spectacular · PostgreSQL |
-| **[site-recipes-api](https://github.com/Domiff/site-recipes-api)** | Recipe service with cookie sessions stored in Redis, CSRF protection and CRUD with categories. | FastAPI · Redis · PostgreSQL · Gunicorn |
-| **[questions-answers-service](https://github.com/Domiff/questions-answers-service)** | Q&A REST API with OpenAPI documentation, fully dockerized. | DRF · PostgreSQL · Docker |
-
-### Applications
-
-| Project | Description | Stack |
-| ------- | ----------- | ----- |
-| **[book-shop](https://github.com/Domiff/book-shop)** | Book store with search, staff catalog management, authentication and a REST API. | Django · PostgreSQL · Docker |
-| **[site-recipes-app](https://github.com/Domiff/site-recipes-app)** | Recipe application with user authentication. | Django · PostgreSQL |
-
-### Bots
-
-| Project | Description | Stack |
-| ------- | ----------- | ----- |
-| **[todo-bot](https://github.com/Domiff/todo-bot)** | Telegram client for [todo-api](https://github.com/Domiff/todo-api): multi-step forms built as finite state machines rather than a chain of message handlers, FSM state kept in Redis so a half-filled form survives a restart, and JWTs refreshed by the bot itself. | aiogram 3 · aiogram-dialog · Redis · Docker Compose |
-| **[weather-bot](https://github.com/Domiff/weather-bot)** | Telegram bot for real-time forecasts via the OpenWeatherMap API. | aiogram 3 · aiohttp |
-| **[tarot-cards](https://github.com/Domiff/tarot-cards)** | Telegram bot for the Rider–Waite–Smith tarot deck, with every card description, daily reading and history chapter authored in a separate admin panel. The bot and the admin run as independent processes sharing only the database layer; admin forms validate text against Telegram's 4096-character message limit. | aiogram 3 · SQLAdmin · SQLAlchemy 2 · Alembic · Redis · PostgreSQL |
+| **[realtime-messenger](https://github.com/Domiff/realtime-messenger)** | Messenger backend: chats with roles, message history over REST and live delivery over WebSockets. Frames are persisted and published on Redis pub/sub, so a connection is not tied to the worker that accepted it. The WS handshake reads the token from the query string; refresh lives in an httpOnly cookie and rotates on use. Every auth failure is the same `401`. | FastAPI · WebSockets · Redis pub/sub · SQLAlchemy 2 · PostgreSQL |
+| **[tarot-cards](https://github.com/Domiff/tarot-cards)** | Telegram bot for the Rider–Waite–Smith deck, with every card, daily reading and history chapter authored in a separate admin panel. The bot and the admin are independent processes sharing only the database; admin forms cap text at Telegram's 4096-character limit; Redis cache is dropped on save. | aiogram 3 · SQLAdmin · SQLAlchemy 2 · Redis · PostgreSQL |
+| **[crypto-api](https://github.com/Domiff/crypto-api)** | Deribit index price tracker: a Taskiq scheduler pulls BTC and ETH tickers over HTTP on an interval, stores them in PostgreSQL, and exposes a read-only FastAPI. Failed fetches retry with delay; Redis is the broker. | FastAPI · Taskiq · Redis · PostgreSQL |
 
 ---
 
-## How I Work
-
-I keep the transport layer disposable. A handler parses input and returns a response;
-the rules live in a service and every query in a repository. In `cafe` the HTML pages
-and the JSON API are separate router modules sitting on the same services — the
-transport differs, the rules behind it do not.
-
-Async is a decision about the workload, not a default. These services spend their time
-waiting on sockets, so async pays for itself — and where a library is still blocking,
-the boundary is explicit rather than a blocking call sitting unnoticed inside an async
-handler.
-
-Work that can be slow or fail on its own goes to a worker. Sending mail over SMTP or
-pulling prices from an exchange should not decide how long a request takes, and a
-retry there is cheaper than a failed response.
-
-Cache invalidation is driven by the event that made the data stale. In `cafe` an edit
-in the admin panel drops the affected page immediately; a TTL on its own would keep
-serving the old version for as long as it lasts.
-
-Auth is designed around a leaked token. Access tokens stay short-lived, refresh tokens
-rotate and the spent one is blacklisted, and in the browser the refresh token lives in
-an httpOnly cookie that page scripts cannot read.
-
-Configuration comes from the environment and secrets never enter the repository. Every
-project starts with one `docker compose up` and follows the same layout, so the second
-one needs no explanation.
-
-Logs are structured and collected centrally — reading them one container at a time
-stops working the moment there is more than one container.
-
----
-
-## Contact
+## Contacts
 
 - Telegram — [@TYGDYK](https://t.me/TYGDYK)
 - Email — [dmlegasy@gmail.com](mailto:dmlegasy@gmail.com)
